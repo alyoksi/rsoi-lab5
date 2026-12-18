@@ -4,6 +4,49 @@
 
 ## OAuth2 Authorization
 
+```mermaid
+sequenceDiagram
+    actor Client as Клиент / Postman
+    participant Gateway
+    participant Keycloak
+    participant Flight as Flight Service
+    participant Ticket as Ticket Service
+    participant Bonus as Bonus Service
+
+    Note over Client,Keycloak: Получение токена
+    Client->>Gateway: POST /oauth/token<br/>Логин, пароль, clientId, clientSecret
+    Gateway->>Keycloak: POST .../token<br/>grant_type=password, scope=openid profile email
+    Keycloak-->>Gateway: Подписанный access_token
+    Gateway-->>Client: Ответ Keycloak с access_token
+
+    Note over Client,Bonus: Покупка билета
+    Client->>Gateway: POST /api/v1/tickets<br/>Authorization: Bearer JWT
+    opt Для проверки требуется обновить ключи Gateway
+        Gateway->>Keycloak: GET .../certs
+        Keycloak-->>Gateway: JWKS с публичными ключами
+    end
+    Gateway->>Gateway: Проверка JWT
+    alt JWT действителен
+        Note over Flight,Bonus: Каждый сервис проверяет исходный JWT по своему кешу JWKS
+        Gateway->>Flight: Получить рейс + JWT
+        Flight-->>Gateway: Данные рейса
+        Gateway->>Ticket: Создать билет + JWT
+        Ticket-->>Gateway: Билет с владельцем из preferred_username
+        Gateway->>Bonus: Начислить или списать бонусы + JWT
+        alt Бонусная операция выполнена
+            Bonus-->>Gateway: Суммы оплаты и баланс
+            Gateway-->>Client: 200 OK, билет и бонусы
+        else Ошибка бонусной операции
+            Bonus--xGateway: Ошибка или тайм-аут
+            Gateway->>Ticket: Откатить создание билета + JWT
+            Note over Gateway,Ticket: При недоступности Ticket откат можно повторить до истечения JWT
+            Gateway-->>Client: Ошибка покупки
+        end
+    else Токен отсутствует или не прошёл проверку
+        Gateway-->>Client: 401 Unauthorized
+    end
+```
+
 ### Формулировка
 
 На базе [Лабораторной работы #4](https://github.com/bmstu-rsoi/lab2-template) реализовать OAuth2 token-based
