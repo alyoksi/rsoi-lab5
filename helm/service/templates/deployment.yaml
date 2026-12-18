@@ -14,12 +14,17 @@ spec:
     spec:
       containers:
         - name: {{ .Release.Name }}
-          image: "{{ .Values.imageRegistry }}/rsoi-{{ .Release.Name }}:{{ .Values.imageTag }}"
+          image: "{{ required "imageRegistry is required" .Values.imageRegistry }}/rsoi-{{ .Release.Name }}:{{ required "imageTag is required" .Values.imageTag }}"
           ports:
             - name: http
               containerPort: {{ .Values.port }}
-          {{- if or .Values.env .Values.databaseKey }}
           env:
+            - name: OIDC_ISSUER
+              value: {{ required "oidc.issuer is required" .Values.oidc.issuer | quote }}
+            - name: OIDC_AUDIENCE
+              value: {{ .Values.oidc.audience | quote }}
+            - name: OIDC_JWKS_URL
+              value: {{ .Values.oidc.jwksUrl | quote }}
             {{- range $name, $value := .Values.env }}
             - name: {{ $name }}
               value: {{ printf "%q" $value }}
@@ -31,7 +36,6 @@ spec:
                   name: booking-db
                   key: {{ . }}
             {{- end }}
-          {{- end }}
           readinessProbe:
             httpGet:
               path: /manage/health

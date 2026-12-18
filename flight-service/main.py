@@ -5,6 +5,8 @@ from fastapi import FastAPI, Depends, HTTPException, Query
 from sqlalchemy import create_engine, Column, Integer, String, DateTime, ForeignKey, text
 from sqlalchemy.orm import declarative_base, sessionmaker, relationship, Session
 
+from common.auth import install_auth
+
 DB_URL = os.getenv("DB_URL", "postgresql://program:test@localhost:5432/flights")
 engine = create_engine(DB_URL, pool_pre_ping=True)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
@@ -39,6 +41,7 @@ def get_db():
         db.close()
 
 app = FastAPI(title="Flight Service")
+install_auth(app)
 
 # The Postman collection uses AFL031 from the first page.
 AIRPORTS = {

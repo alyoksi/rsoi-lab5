@@ -1,14 +1,20 @@
 {{- if .Values.ingress.enabled }}
+{{- $host := required "ingress.host is required" .Values.ingress.host }}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: {{ .Release.Name }}
+  annotations:
+    traefik.ingress.kubernetes.io/router.entrypoints: websecure
+    traefik.ingress.kubernetes.io/router.tls: "true"
 spec:
-  {{- with .Values.ingress.className }}
-  ingressClassName: {{ . }}
-  {{- end }}
+  ingressClassName: {{ .Values.ingress.className }}
+  tls:
+    - hosts: [{{ $host | quote }}]
+      secretName: {{ required "ingress.tlsSecret is required" .Values.ingress.tlsSecret }}
   rules:
-    - http:
+    - host: {{ $host | quote }}
+      http:
         paths:
           - path: /api
             pathType: Prefix
@@ -17,7 +23,11 @@ spec:
                 name: {{ .Release.Name }}
                 port:
                   name: http
-      {{- with .Values.ingress.host }}
-      host: {{ printf "%q" . }}
-      {{- end }}
+          - path: /oauth/token
+            pathType: Exact
+            backend:
+              service:
+                name: {{ .Release.Name }}
+                port:
+                  name: http
 {{- end }}

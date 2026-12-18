@@ -5,6 +5,8 @@ from collections.abc import Awaitable
 import httpx
 from fastapi import HTTPException
 
+from common.auth import BEARER_CHALLENGE
+
 
 REQUEST_TIMEOUT = 2.0
 
@@ -37,7 +39,8 @@ def require_success(response: httpx.Response) -> None:
     except ValueError:
         body = {}
     detail = body.get("detail", response.reason_phrase) if isinstance(body, dict) else response.reason_phrase
-    raise HTTPException(status_code=response.status_code, detail=detail)
+    headers = BEARER_CHALLENGE if response.status_code == 401 else None
+    raise HTTPException(status_code=response.status_code, detail=detail, headers=headers)
 
 
 class CircuitBreaker:

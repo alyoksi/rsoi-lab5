@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-set -e
+set -euo pipefail
 
-export VARIANT="v1"
-export SCRIPT_PATH=/docker-entrypoint-initdb.d/
-export PGPASSWORD=postgres
-psql -f "$SCRIPT_PATH/scripts/db-$VARIANT.sql"
+for database in flights tickets privileges; do
+  psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" \
+    --set=db="$database" <<'SQL'
+CREATE DATABASE :"db" OWNER program;
+SQL
+done

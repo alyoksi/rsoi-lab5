@@ -1,9 +1,14 @@
-imageRegistry: docker.io/alyoks1
-imageTag: v1
+imageRegistry: ""
+imageTag: ""
 port: 8080
 env: {}
 databaseKey: ""
+oidc:
+  issuer: ""
+  audience: flight-api
+  jwksUrl: http://keycloak:8080/realms/rsoi/protocol/openid-connect/certs
 ingress:
   enabled: false
-  className: ""
+  className: traefik
   host: ""
+  tlsSecret: ""

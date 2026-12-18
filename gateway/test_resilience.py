@@ -1,12 +1,15 @@
 import asyncio
 import json
+import time
 import uuid
+from contextlib import suppress
 from unittest.mock import patch
 
 import httpx
 import pytest
 
 import main
+from common.auth import AuthenticatedUser
 from resilience import CircuitBreaker, ServiceUnavailable
 
 
@@ -48,14 +51,15 @@ def test_breaker_skips_requests_and_allows_single_probe():
     asyncio.run(scenario())
 
 
-def test_failed_purchase_rolls_back_and_return_retries(monkeypatch):
+def test_failed_purchase_rolls_back_and_return_retries(monkeypatch, verifier, issue_token):
     monkeypatch.setattr(main, "FLIGHT_URL", "http://flight:8060")
     monkeypatch.setattr(main, "TICKET_URL", "http://ticket:8070")
     monkeypatch.setattr(main, "BONUS_URL", "http://bonus:8050")
     monkeypatch.setattr(main, "bonus_breaker", CircuitBreaker(main.BONUS_SERVICE))
+    monkeypatch.setattr(main.app.state, "token_verifier", verifier)
 
     async def scenario():
-        headers = {"X-User-Name": "Test Max"}
+        headers = {"Authorization": f"Bearer {issue_token()}"}
         payload = {"flightNumber": "AFL031", "price": 1500, "paidFromBalance": False}
         tickets = {}
         bonus_online = False
@@ -63,6 +67,7 @@ def test_failed_purchase_rolls_back_and_return_retries(monkeypatch):
         failed_refund = asyncio.Event()
 
         async def downstream(request):
+            assert request.headers["Authorization"] == headers["Authorization"]
             path = request.url.path
             method = request.method
             if request.url.port == 8060:
@@ -86,7 +91,6 @@ def test_failed_purchase_rolls_back_and_return_retries(monkeypatch):
                     failed_refund.set()
                 raise httpx.ConnectError("service stopped", request=request)
             if method == "DELETE":
-                assert request.headers["X-User-Name"] == "Test Max"
                 refund_succeeded.set()
                 return httpx.Response(200)
             return httpx.Response(200, json={"balance": 1650, "status": "GOLD"})
@@ -115,5 +119,31 @@ def test_failed_purchase_rolls_back_and_return_retries(monkeypatch):
                 bonus_online = True
                 await asyncio.wait_for(refund_succeeded.wait(), timeout=1)
                 await asyncio.wait_for(main.app.state.retry_queue.join(), timeout=1)
+
+    asyncio.run(scenario())
+
+
+def test_expired_deferred_delete_is_not_sent(monkeypatch):
+    async def unexpected_delete(client, job):
+        pytest.fail("The retry worker sent an expired token")
+
+    monkeypatch.setattr(main, "send_delete", unexpected_delete)
+
+    async def scenario():
+        queue = asyncio.Queue()
+        expired_user = AuthenticatedUser("test-user", "already-expired", int(time.time()) - 1)
+        job = main.PendingDelete(main.BONUS_SERVICE, "http://bonus/refund", expired_user)
+        main.enqueue_retry(queue, job)
+        assert queue.empty()
+
+        # A queued token can also expire while an earlier job is processing.
+        queue.put_nowait(job)
+        worker = asyncio.create_task(main.process_retries(queue))
+        try:
+            await asyncio.wait_for(queue.join(), timeout=1)
+        finally:
+            worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker
 
     asyncio.run(scenario())

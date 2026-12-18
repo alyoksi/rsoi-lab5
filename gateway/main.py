@@ -7,11 +7,13 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 
 import httpx
-from fastapi import FastAPI, Header, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from common.auth import AuthenticatedUser, CurrentUser, install_auth
 from resilience import CircuitBreaker, REQUEST_TIMEOUT, ServiceUnavailable, require_success, send_request
+from token_adapter import router as token_router
 
 
 FLIGHT_URL = os.getenv("FLIGHT_SERVICE_URL", "http://localhost:8060")
@@ -33,18 +35,21 @@ logger = logging.getLogger(__name__)
 class PendingDelete:
     service: str
     url: str
-    username: str
+    user: AuthenticatedUser
     retry_at: float = 0.0
 
 
 async def send_delete(client: httpx.AsyncClient, job: PendingDelete):
     response = await send_request(
-        job.service, client.delete(job.url, headers={"X-User-Name": job.username})
+        job.service, client.delete(job.url, headers=job.user.headers)
     )
     require_success(response)
 
 
 def enqueue_retry(queue: asyncio.Queue[PendingDelete], job: PendingDelete):
+    if time.time() + RETRY_INTERVAL >= job.user.expires_at:
+        logger.error("Deferred DELETE %s cannot run before the access token expires", job.url)
+        return
     job.retry_at = time.monotonic() + RETRY_INTERVAL
     queue.put_nowait(job)
 
@@ -55,6 +60,9 @@ async def process_retries(queue: asyncio.Queue[PendingDelete]):
             job = await queue.get()
             try:
                 await asyncio.sleep(max(0, job.retry_at - time.monotonic()))
+                if time.time() >= job.user.expires_at:
+                    logger.error("Deferred DELETE %s skipped after access token expired", job.url)
+                    continue
                 await send_delete(client, job)
             except ServiceUnavailable:
                 enqueue_retry(queue, job)
@@ -77,6 +85,8 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Gateway Service", lifespan=lifespan)
+install_auth(app, public_paths=("/oauth/token",))
+app.include_router(token_router)
 
 
 @app.exception_handler(ServiceUnavailable)
@@ -93,25 +103,25 @@ def health():
 
 
 @app.get("/api/v1/flights")
-async def get_flights(page: int = 1, size: int = 10):
+async def get_flights(user: CurrentUser, page: int = 1, size: int = 10):
     async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
         response = await flight_breaker.get(
-            client, f"{FLIGHT_URL}/api/v1/flights", params={"page": page, "size": size}
+            client, f"{FLIGHT_URL}/api/v1/flights", headers=user.headers, params={"page": page, "size": size}
         )
         require_success(response)
         return response.json()
 
 
-async def read_privilege(client: httpx.AsyncClient, username: str):
+async def read_privilege(client: httpx.AsyncClient, user: AuthenticatedUser):
     response = await bonus_breaker.get(
-        client, f"{BONUS_URL}/api/v1/privilege", headers={"X-User-Name": username}
+        client, f"{BONUS_URL}/api/v1/privilege", headers=user.headers
     )
     require_success(response)
     return response.json()
 
 
 @app.get("/api/v1/privilege")
-async def get_privilege(x_user_name: str = Header(..., alias="X-User-Name")):
+async def get_privilege(user: CurrentUser):
     deadline = time.monotonic() + 15.0
 
     async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
@@ -123,7 +133,7 @@ async def get_privilege(x_user_name: str = Header(..., alias="X-User-Name")):
 
             try:
                 return await asyncio.wait_for(
-                    read_privilege(client, x_user_name),
+                    read_privilege(client, user),
                     timeout=remaining,
                 )
             except asyncio.TimeoutError as exc:
@@ -146,39 +156,41 @@ def ticket_details(ticket, flight):
     }
 
 
-async def enrich_ticket(client: httpx.AsyncClient, ticket):
+async def enrich_ticket(client: httpx.AsyncClient, ticket, user: AuthenticatedUser):
     try:
         flight_response = await flight_breaker.get(
-            client, f"{FLIGHT_URL}/api/v1/flights/{ticket['flightNumber']}"
+            client, f"{FLIGHT_URL}/api/v1/flights/{ticket['flightNumber']}", headers=user.headers
         )
+        if flight_response.status_code == 401:
+            require_success(flight_response)
         flight = flight_response.json() if flight_response.status_code == 200 else {}
     except ServiceUnavailable:
         flight = {}
     return ticket_details(ticket, flight)
 
 
-async def read_tickets(client: httpx.AsyncClient, username: str):
+async def read_tickets(client: httpx.AsyncClient, user: AuthenticatedUser):
     response = await ticket_breaker.get(
-        client, f"{TICKET_URL}/api/v1/tickets", headers={"X-User-Name": username}
+        client, f"{TICKET_URL}/api/v1/tickets", headers=user.headers
     )
     require_success(response)
-    return [await enrich_ticket(client, ticket) for ticket in response.json()]
+    return [await enrich_ticket(client, ticket, user) for ticket in response.json()]
 
 
 @app.get("/api/v1/tickets")
-async def get_tickets(x_user_name: str = Header(..., alias="X-User-Name")):
+async def get_tickets(user: CurrentUser):
     async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
-        return await read_tickets(client, x_user_name)
+        return await read_tickets(client, user)
 
 
 @app.get("/api/v1/tickets/{ticket_uid}")
-async def get_ticket(ticket_uid: str, x_user_name: str = Header(..., alias="X-User-Name")):
+async def get_ticket(ticket_uid: str, user: CurrentUser):
     async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
         response = await ticket_breaker.get(
-            client, f"{TICKET_URL}/api/v1/tickets/{ticket_uid}", headers={"X-User-Name": x_user_name}
+            client, f"{TICKET_URL}/api/v1/tickets/{ticket_uid}", headers=user.headers
         )
         require_success(response)
-        return await enrich_ticket(client, response.json())
+        return await enrich_ticket(client, response.json(), user)
 
 
 class TicketPurchaseRequest(BaseModel):
@@ -198,11 +210,11 @@ async def delete_or_enqueue(client: httpx.AsyncClient, queue: asyncio.Queue[Pend
 async def purchase_ticket(
     data: TicketPurchaseRequest,
     request: Request,
-    x_user_name: str = Header(..., alias="X-User-Name"),
+    user: CurrentUser,
 ):
     async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
         flight_response = await flight_breaker.get(
-            client, f"{FLIGHT_URL}/api/v1/flights/{data.flightNumber}"
+            client, f"{FLIGHT_URL}/api/v1/flights/{data.flightNumber}", headers=user.headers
         )
         if flight_response.status_code == 404:
             raise HTTPException(status_code=400, detail="Flight not found")
@@ -210,7 +222,7 @@ async def purchase_ticket(
         flight = flight_response.json()
 
         ticket_uid = str(uuid.uuid4())
-        rollback = PendingDelete(TICKET_SERVICE, f"{TICKET_URL}/internal/tickets/{ticket_uid}", x_user_name)
+        rollback = PendingDelete(TICKET_SERVICE, f"{TICKET_URL}/internal/tickets/{ticket_uid}", user)
         try:
             ticket_response = await send_request(
                 TICKET_SERVICE,
@@ -219,9 +231,9 @@ async def purchase_ticket(
                     json={
                         "flightNumber": data.flightNumber,
                         "price": data.price,
-                        "username": x_user_name,
                         "ticketUid": ticket_uid,
                     },
+                    headers=user.headers,
                 ),
             )
         except ServiceUnavailable as exc:
@@ -241,17 +253,20 @@ async def purchase_ticket(
                         "price": data.price,
                         "paidFromBalance": data.paidFromBalance,
                     },
-                    headers={"X-User-Name": x_user_name},
+                    headers=user.headers,
                 ),
             )
             require_success(bonus_response)
         except (ServiceUnavailable, HTTPException) as exc:
-            await delete_or_enqueue(client, request.app.state.retry_queue, rollback)
+            try:
+                await delete_or_enqueue(client, request.app.state.retry_queue, rollback)
+            except HTTPException as rollback_error:
+                logger.error("Ticket rollback %s rejected with HTTP %s", ticket_uid, rollback_error.status_code)
             if isinstance(exc, ServiceUnavailable) and exc.request_may_have_run:
                 # Give an in-flight bonus transaction time to settle before undoing it.
                 enqueue_retry(
                     request.app.state.retry_queue,
-                    PendingDelete(BONUS_SERVICE, f"{BONUS_URL}/api/v1/privilege/{ticket_uid}", x_user_name),
+                    PendingDelete(BONUS_SERVICE, f"{BONUS_URL}/api/v1/privilege/{ticket_uid}", user),
                 )
             raise
 
@@ -266,28 +281,28 @@ async def purchase_ticket(
 
 @app.delete("/api/v1/tickets/{ticket_uid}")
 async def cancel_ticket(
-    ticket_uid: str, request: Request, x_user_name: str = Header(..., alias="X-User-Name")
+    ticket_uid: str, request: Request, user: CurrentUser
 ):
     async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
         response = await send_request(
             TICKET_SERVICE,
-            client.delete(f"{TICKET_URL}/api/v1/tickets/{ticket_uid}", headers={"X-User-Name": x_user_name}),
+            client.delete(f"{TICKET_URL}/api/v1/tickets/{ticket_uid}", headers=user.headers),
         )
         require_success(response)
         await delete_or_enqueue(
             client,
             request.app.state.retry_queue,
-            PendingDelete(BONUS_SERVICE, f"{BONUS_URL}/api/v1/privilege/{ticket_uid}", x_user_name),
+            PendingDelete(BONUS_SERVICE, f"{BONUS_URL}/api/v1/privilege/{ticket_uid}", user),
         )
         return Response(status_code=204)
 
 
 @app.get("/api/v1/me")
-async def get_me(x_user_name: str = Header(..., alias="X-User-Name")):
+async def get_me(user: CurrentUser):
     async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
-        tickets = await read_tickets(client, x_user_name)
+        tickets = await read_tickets(client, user)
         try:
-            bonus = await read_privilege(client, x_user_name)
+            bonus = await read_privilege(client, user)
             privilege = {"balance": bonus["balance"], "status": bonus["status"]}
         except ServiceUnavailable:
             privilege = {}

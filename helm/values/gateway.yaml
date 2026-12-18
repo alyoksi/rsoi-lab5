@@ -3,5 +3,6 @@ env:
   FLIGHT_SERVICE_URL: http://flight-service:8060
   TICKET_SERVICE_URL: http://ticket-service:8070
   BONUS_SERVICE_URL: http://bonus-service:8050
+  KEYCLOAK_TOKEN_URL: http://keycloak:8080/realms/rsoi/protocol/openid-connect/token
 ingress:
   enabled: true

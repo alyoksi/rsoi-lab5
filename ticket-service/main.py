@@ -1,10 +1,12 @@
 import os
 import uuid
-from fastapi import FastAPI, Depends, HTTPException, Header, Response
+from fastapi import FastAPI, Depends, HTTPException, Response
 from sqlalchemy import create_engine, Column, Integer, String, UUID
 from sqlalchemy.orm import declarative_base, sessionmaker, Session
 from pydantic import BaseModel
 from typing import Optional
+
+from common.auth import CurrentUser, install_auth
 
 DB_URL = os.getenv("DB_URL", "postgresql://program:test@localhost:5432/tickets")
 engine = create_engine(DB_URL, pool_pre_ping=True)
@@ -30,11 +32,11 @@ def get_db():
         db.close()
 
 app = FastAPI(title="Ticket Service")
+install_auth(app)
 
 class TicketCreate(BaseModel):
     flightNumber: str
     price: int
-    username: str
     ticketUid: Optional[str] = None
 
 @app.get("/manage/health")
@@ -42,8 +44,8 @@ def health():
     return {"status": "OK"}
 
 @app.get("/api/v1/tickets")
-def get_tickets(x_user_name: str = Header(..., alias="X-User-Name"), db: Session = Depends(get_db)):
-    tickets = db.query(Ticket).filter(Ticket.username == x_user_name).all()
+def get_tickets(user: CurrentUser, db: Session = Depends(get_db)):
+    tickets = db.query(Ticket).filter(Ticket.username == user.username).all()
     result = []
     for t in tickets:
         result.append({
@@ -55,11 +57,11 @@ def get_tickets(x_user_name: str = Header(..., alias="X-User-Name"), db: Session
     return result
 
 @app.post("/api/v1/tickets")
-def create_ticket(data: TicketCreate, db: Session = Depends(get_db)):
+def create_ticket(data: TicketCreate, user: CurrentUser, db: Session = Depends(get_db)):
     t_uid = uuid.UUID(data.ticketUid) if data.ticketUid else uuid.uuid4()
     t = Ticket(
         ticket_uid=t_uid,
-        username=data.username,
+        username=user.username,
         flight_number=data.flightNumber,
         price=data.price,
         status="PAID"
@@ -75,13 +77,13 @@ def create_ticket(data: TicketCreate, db: Session = Depends(get_db)):
     }
 
 @app.get("/api/v1/tickets/{ticket_uid}")
-def get_ticket(ticket_uid: str, x_user_name: str = Header(..., alias="X-User-Name"), db: Session = Depends(get_db)):
+def get_ticket(ticket_uid: str, user: CurrentUser, db: Session = Depends(get_db)):
     try:
         u_uid = uuid.UUID(ticket_uid)
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid UUID format")
         
-    t = db.query(Ticket).filter(Ticket.ticket_uid == u_uid, Ticket.username == x_user_name).first()
+    t = db.query(Ticket).filter(Ticket.ticket_uid == u_uid, Ticket.username == user.username).first()
     if not t:
         raise HTTPException(status_code=404, detail="Ticket not found")
     return {
@@ -92,13 +94,13 @@ def get_ticket(ticket_uid: str, x_user_name: str = Header(..., alias="X-User-Nam
     }
 
 @app.delete("/api/v1/tickets/{ticket_uid}")
-def cancel_ticket(ticket_uid: str, x_user_name: str = Header(..., alias="X-User-Name"), db: Session = Depends(get_db)):
+def cancel_ticket(ticket_uid: str, user: CurrentUser, db: Session = Depends(get_db)):
     try:
         u_uid = uuid.UUID(ticket_uid)
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid UUID format")
         
-    t = db.query(Ticket).filter(Ticket.ticket_uid == u_uid, Ticket.username == x_user_name).first()
+    t = db.query(Ticket).filter(Ticket.ticket_uid == u_uid, Ticket.username == user.username).first()
     if not t:
         raise HTTPException(status_code=404, detail="Ticket not found")
     t.status = "CANCELED" 
@@ -107,8 +109,8 @@ def cancel_ticket(ticket_uid: str, x_user_name: str = Header(..., alias="X-User-
 
 @app.delete("/internal/tickets/{ticket_uid}", status_code=204)
 def rollback_ticket(
-    ticket_uid: uuid.UUID, x_user_name: str = Header(..., alias="X-User-Name"), db: Session = Depends(get_db)
+    ticket_uid: uuid.UUID, user: CurrentUser, db: Session = Depends(get_db)
 ):
-    db.query(Ticket).filter(Ticket.ticket_uid == ticket_uid, Ticket.username == x_user_name).delete()
+    db.query(Ticket).filter(Ticket.ticket_uid == ticket_uid, Ticket.username == user.username).delete()
     db.commit()
     return Response(status_code=204)

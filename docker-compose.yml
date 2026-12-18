@@ -1,3 +1,13 @@
+x-oidc: &oidc
+  OIDC_ISSUER: ${OIDC_ISSUER:-http://localhost:8081/realms/rsoi}
+  OIDC_AUDIENCE: flight-api
+  OIDC_JWKS_URL: http://keycloak:8080/realms/rsoi/protocol/openid-connect/certs
+
+x-health: &health
+  interval: 3s
+  timeout: 2s
+  retries: 20
+
 services:
   postgres:
     image: library/postgres:13
@@ -8,56 +18,82 @@ services:
       POSTGRES_DB: postgres
     volumes:
       - db-data:/var/lib/postgresql/data
-      - ./postgres/:/docker-entrypoint-initdb.d/
-    ports:
-      - "5432:5432"
+      - ./postgres/:/docker-entrypoint-initdb.d/:ro
+    healthcheck:
+      <<: *health
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
 
   flight-service:
-    build: ./flight-service
+    build:
+      context: .
+      dockerfile: flight-service/Dockerfile
     image: ${DOCKERHUB_USERNAME:-local}/rsoi-flight-service:${IMAGE_TAG:-dev}
-    ports:
-      - "8060:8060"
     environment:
-      - DB_URL=postgresql://program:test@postgres:5432/flights
+      <<: *oidc
+      DB_URL: postgresql://program:test@postgres:5432/flights
     depends_on:
-      - postgres
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8060/manage/health', timeout=1)"]
     restart: on-failure
 
   ticket-service:
-    build: ./ticket-service
+    build:
+      context: .
+      dockerfile: ticket-service/Dockerfile
     image: ${DOCKERHUB_USERNAME:-local}/rsoi-ticket-service:${IMAGE_TAG:-dev}
-    ports:
-      - "8070:8070"
     environment:
-      - DB_URL=postgresql://program:test@postgres:5432/tickets
+      <<: *oidc
+      DB_URL: postgresql://program:test@postgres:5432/tickets
     depends_on:
-      - postgres
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8070/manage/health', timeout=1)"]
     restart: on-failure
 
   bonus-service:
-    build: ./bonus-service
+    build:
+      context: .
+      dockerfile: bonus-service/Dockerfile
     image: ${DOCKERHUB_USERNAME:-local}/rsoi-bonus-service:${IMAGE_TAG:-dev}
-    ports:
-      - "8050:8050"
     environment:
-      - DB_URL=postgresql://program:test@postgres:5432/privileges
+      <<: *oidc
+      DB_URL: postgresql://program:test@postgres:5432/privileges
     depends_on:
-      - postgres
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8050/manage/health', timeout=1)"]
     restart: on-failure
 
   gateway-service:
-    build: ./gateway
+    build:
+      context: .
+      dockerfile: gateway/Dockerfile
     image: ${DOCKERHUB_USERNAME:-local}/rsoi-gateway:${IMAGE_TAG:-dev}
     ports:
-      - "8080:8080"
+      - "127.0.0.1:${GATEWAY_PORT:-8080}:8080"
     environment:
-      - FLIGHT_SERVICE_URL=http://flight-service:8060
-      - TICKET_SERVICE_URL=http://ticket-service:8070
-      - BONUS_SERVICE_URL=http://bonus-service:8050
+      <<: *oidc
+      FLIGHT_SERVICE_URL: http://flight-service:8060
+      TICKET_SERVICE_URL: http://ticket-service:8070
+      BONUS_SERVICE_URL: http://bonus-service:8050
+      KEYCLOAK_TOKEN_URL: http://keycloak:8080/realms/rsoi/protocol/openid-connect/token
     depends_on:
-      - flight-service
-      - ticket-service
-      - bonus-service
+      flight-service:
+        condition: service_healthy
+      ticket-service:
+        condition: service_healthy
+      bonus-service:
+        condition: service_healthy
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8080/manage/health', timeout=1)"]
     restart: on-failure
 
 volumes:

@@ -1,11 +1,13 @@
 import os
 import uuid
 import datetime
-from fastapi import FastAPI, Depends, HTTPException, Header
+from fastapi import FastAPI, Depends, HTTPException
 from sqlalchemy import create_engine, Column, Integer, String, DateTime, ForeignKey, UUID
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import declarative_base, sessionmaker, relationship, Session
 from pydantic import BaseModel
+
+from common.auth import CurrentUser, install_auth
 
 DB_URL = os.getenv("DB_URL", "postgresql://program:test@localhost:5432/privileges")
 connect_args = {"check_same_thread": False} if "sqlite" in DB_URL else {}
@@ -48,6 +50,7 @@ def get_db():
         db.close()
 
 app = FastAPI(title="Bonus Service")
+install_auth(app)
 
 @app.on_event("startup")
 def seed_bonus():
@@ -92,8 +95,8 @@ def get_or_create_privilege(db: Session, username: str, *, lock: bool = False):
 
 
 @app.get("/api/v1/privilege")
-def get_privilege(x_user_name: str = Header(..., alias="X-User-Name"), db: Session = Depends(get_db)):
-    p = get_or_create_privilege(db, x_user_name)
+def get_privilege(user: CurrentUser, db: Session = Depends(get_db)):
+    p = get_or_create_privilege(db, user.username)
     db.commit()
     history = db.query(PrivilegeHistory).filter(
         PrivilegeHistory.privilege_id == p.id
@@ -118,13 +121,13 @@ class BalanceOperation(BaseModel):
     paidFromBalance: bool
 
 @app.post("/api/v1/privilege/use")
-def use_or_accrue_bonus(data: BalanceOperation, x_user_name: str = Header(..., alias="X-User-Name"), db: Session = Depends(get_db)):
+def use_or_accrue_bonus(data: BalanceOperation, user: CurrentUser, db: Session = Depends(get_db)):
     try:
         ticket_uid = uuid.UUID(data.ticketUid)
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid UUID format")
 
-    p = get_or_create_privilege(db, x_user_name, lock=True)
+    p = get_or_create_privilege(db, user.username, lock=True)
     paid_by_bonuses = 0
     paid_by_money = data.price
 
@@ -159,13 +162,13 @@ def use_or_accrue_bonus(data: BalanceOperation, x_user_name: str = Header(..., a
     }
 
 @app.delete("/api/v1/privilege/{ticket_uid}")
-def refund_bonus(ticket_uid: str, x_user_name: str = Header(..., alias="X-User-Name"), db: Session = Depends(get_db)):
+def refund_bonus(ticket_uid: str, user: CurrentUser, db: Session = Depends(get_db)):
     try:
         u_uid = uuid.UUID(ticket_uid)
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid UUID format")
 
-    p = db.query(Privilege).filter(Privilege.username == x_user_name).with_for_update().one_or_none()
+    p = db.query(Privilege).filter(Privilege.username == user.username).with_for_update().one_or_none()
     if p is None or db.get(PrivilegeRefund, (p.id, u_uid)) is not None:
         return {"status": "OK"}
 

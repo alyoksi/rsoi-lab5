@@ -1,0 +1,8 @@
+host: ""
+realm: ""
+ingress:
+  className: traefik
+  tlsSecret: ""
+secretName: keycloak-secrets
+postgres:
+  storage: 1Gi
