@@ -9,15 +9,25 @@ permissions:
   contents: read
   checks: write
 
+concurrency:
+  group: ${{ github.event_name == 'push' && 'lab5-timeweb' || github.ref }}
+  cancel-in-progress: false
+
 env:
-  COMPOSE_PROJECT_NAME: rsoi-lab5-ci
-  COMPOSE_FILE: docker-compose.yml:docker-compose.keycloak.yml
+  DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME || 'alyoks1' }}
+  IMAGE_TAG: lab5-${{ github.sha }}
+  GATEWAY_PORT: '18085'
+  KEYCLOAK_PORT: '18081'
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   build:
     name: Autograding
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,29 +45,85 @@ jobs:
 
       - uses: docker/setup-buildx-action@v3
 
-      - name: Generate credentials for this runner
+      - name: Connect to Timeweb Kubernetes
+        if: github.event_name == 'push'
+        env:
+          KUBE_CONFIG_B64: ${{ secrets.KUBE_CONFIG_B64 }}
         run: |
-          client_secret=$(openssl rand -hex 32)
-          test_password=$(openssl rand -hex 24)
-          echo "::add-mask::$client_secret"
-          echo "::add-mask::$test_password"
-          printf 'KEYCLOAK_CLIENT_SECRET=%s\nKEYCLOAK_TEST_PASSWORD=%s\n' \
-            "$client_secret" "$test_password" >> "$GITHUB_ENV"
+          : "${KUBE_CONFIG_B64:?Add the Timeweb kubeconfig as repository secret KUBE_CONFIG_B64}"
+          umask 077
+          kubeconfig="$RUNNER_TEMP/rsoi-lab5-kubeconfig"
+          printf '%s' "$KUBE_CONFIG_B64" | base64 --decode > "$kubeconfig"
+          kubectl --kubeconfig "$kubeconfig" --request-timeout=20s get namespace rsoi-lab5 --ignore-not-found -o name
+          printf 'KUBECONFIG=%s\n' "$kubeconfig" >> "$GITHUB_ENV"
 
-      - name: Build images and start the integration stack
+      - uses: docker/login-action@v3
+        if: github.event_name == 'push'
+        with:
+          username: ${{ env.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build images
+        timeout-minutes: 10
         run: |
-          docker compose build
-          docker compose up -d --wait --wait-timeout 180
-          python tools/check_keycloak.py
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            docker compose build --push
+          else
+            docker compose build --provenance=false
+          fi
+
+      - name: Start Kubernetes on the pull request runner
+        if: github.event_name == 'pull_request'
+        uses: helm/kind-action@v1.12.0
+        with:
+          cluster_name: rsoi-lab5-ci
+          wait: 120s
+
+      - name: Load application images into kind
+        if: github.event_name == 'pull_request'
+        run: |
+          kind load docker-image --name rsoi-lab5-ci \
+            "$DOCKERHUB_USERNAME/rsoi-gateway:$IMAGE_TAG" \
+            "$DOCKERHUB_USERNAME/rsoi-flight-service:$IMAGE_TAG" \
+            "$DOCKERHUB_USERNAME/rsoi-ticket-service:$IMAGE_TAG" \
+            "$DOCKERHUB_USERNAME/rsoi-bonus-service:$IMAGE_TAG"
+
+      - uses: azure/setup-helm@v4.3.1
+        with:
+          version: v3.18.4
+
+      - name: Deploy Keycloak and booking services to Kubernetes
+        id: deploy
+        env:
+          LAB5_API_HOST: ${{ github.event_name == 'push' && vars.LAB5_API_HOST || '' }}
+          LAB5_KEYCLOAK_HOST: ${{ github.event_name == 'push' && vars.LAB5_KEYCLOAK_HOST || '' }}
+          LAB5_API_TLS_SECRET: ${{ vars.LAB5_API_TLS_SECRET }}
+          LAB5_KEYCLOAK_TLS_SECRET: ${{ vars.LAB5_KEYCLOAK_TLS_SECRET }}
+        run: bash k8s/deploy.sh
+
+      - name: Open local tunnels to Kubernetes services
+        if: steps.deploy.outputs.public == 'false'
+        run: |
+          kubectl -n rsoi-lab5 port-forward --address 127.0.0.1 service/gateway "$GATEWAY_PORT:8080" \
+            > "$RUNNER_TEMP/rsoi-lab5-gateway-forward.log" 2>&1 &
+          echo "$!" > "$RUNNER_TEMP/rsoi-lab5-gateway-forward.pid"
+          kubectl -n rsoi-lab5 port-forward --address 127.0.0.1 service/keycloak "$KEYCLOAK_PORT:8080" \
+            > "$RUNNER_TEMP/rsoi-lab5-keycloak-forward.log" 2>&1 &
+          echo "$!" > "$RUNNER_TEMP/rsoi-lab5-keycloak-forward.pid"
+          curl --fail --silent --show-error --retry 15 --retry-connrefused --retry-delay 1 \
+            --max-time 5 "http://127.0.0.1:$GATEWAY_PORT/manage/health"
 
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
 
       - name: Install Newman and configure the Postman environment
+        env:
+          SERVICE_URL: ${{ steps.deploy.outputs.service_url }}
+          OIDC_ISSUER: ${{ steps.deploy.outputs.oidc_issuer }}
         run: |
           npm install -g newman@6.2.3
-          python tools/postman_environment.py v1/postman/environment.json
+          bash k8s/prepare-postman.sh v1/postman/environment.json
 
       - name: Run the original Postman collection through Newman
         if: github.event_name == 'push'
@@ -67,15 +133,25 @@ jobs:
         if: github.event_name == 'pull_request'
         run: newman run -e v1/postman/environment.json v1/postman/collection.json
 
-      - name: Show service logs on failure
-        if: failure()
-        run: docker compose logs --tail=80
-
-      - name: Clean up the integration stack
-        if: always() && env.KEYCLOAK_CLIENT_SECRET != ''
+      - name: Show Kubernetes diagnostics on failure
+        if: failure() && steps.deploy.outcome != 'skipped' && steps.deploy.outcome != ''
         run: |
+          kubectl -n rsoi-lab5 get pods,services,pvc
+          kubectl -n rsoi-lab5 get events --sort-by=.lastTimestamp
+          for service in keycloak gateway; do
+            kubectl -n rsoi-lab5 logs "deployment/$service" --tail=80 || true
+          done
+
+      - name: Close tunnels and restore the Postman template
+        if: always()
+        run: |
+          for service in gateway keycloak; do
+            pid_file="$RUNNER_TEMP/rsoi-lab5-$service-forward.pid"
+            if [[ -f "$pid_file" ]]; then
+              kill "$(cat "$pid_file")" || true
+            fi
+          done
           git show HEAD:v1/postman/environment.json > v1/postman/environment.json
-          docker compose down --volumes
 
       - name: Github auto grader mark
         uses: Romanow/google-sheet-autograder-marker@v1.0

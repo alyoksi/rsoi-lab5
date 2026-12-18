@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-namespace=${1:-test}
+namespace=${1:-rsoi-lab5}
 k=(kubectl --namespace "$namespace")
 existing=$("${k[@]}" get secret booking-db --ignore-not-found -o name)
 if [[ -n "$existing" ]]; then

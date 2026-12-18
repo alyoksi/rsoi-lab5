@@ -1,6 +1,8 @@
 host: ""
+hostname: ""
 realm: ""
 ingress:
+  enabled: true
   className: traefik
   tlsSecret: ""
 secretName: keycloak-secrets
