@@ -1,0 +1,64 @@
+services:
+  postgres:
+    image: library/postgres:13
+    restart: on-failure
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: "postgres"
+      POSTGRES_DB: postgres
+    volumes:
+      - db-data:/var/lib/postgresql/data
+      - ./postgres/:/docker-entrypoint-initdb.d/
+    ports:
+      - "5432:5432"
+
+  flight-service:
+    build: ./flight-service
+    image: ${DOCKERHUB_USERNAME:-local}/rsoi-flight-service:${IMAGE_TAG:-dev}
+    ports:
+      - "8060:8060"
+    environment:
+      - DB_URL=postgresql://program:test@postgres:5432/flights
+    depends_on:
+      - postgres
+    restart: on-failure
+
+  ticket-service:
+    build: ./ticket-service
+    image: ${DOCKERHUB_USERNAME:-local}/rsoi-ticket-service:${IMAGE_TAG:-dev}
+    ports:
+      - "8070:8070"
+    environment:
+      - DB_URL=postgresql://program:test@postgres:5432/tickets
+    depends_on:
+      - postgres
+    restart: on-failure
+
+  bonus-service:
+    build: ./bonus-service
+    image: ${DOCKERHUB_USERNAME:-local}/rsoi-bonus-service:${IMAGE_TAG:-dev}
+    ports:
+      - "8050:8050"
+    environment:
+      - DB_URL=postgresql://program:test@postgres:5432/privileges
+    depends_on:
+      - postgres
+    restart: on-failure
+
+  gateway-service:
+    build: ./gateway
+    image: ${DOCKERHUB_USERNAME:-local}/rsoi-gateway:${IMAGE_TAG:-dev}
+    ports:
+      - "8080:8080"
+    environment:
+      - FLIGHT_SERVICE_URL=http://flight-service:8060
+      - TICKET_SERVICE_URL=http://ticket-service:8070
+      - BONUS_SERVICE_URL=http://bonus-service:8050
+    depends_on:
+      - flight-service
+      - ticket-service
+      - bonus-service
+    restart: on-failure
+
+volumes:
+  db-data:

@@ -1,0 +1,4 @@
+apiVersion: v2
+name: booking-service
+description: Service for buying flight tickets
+version: 0.1.0

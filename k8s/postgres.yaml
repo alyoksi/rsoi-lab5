@@ -1,0 +1,89 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+spec:
+  clusterIP: None
+  selector:
+    app: postgres
+  ports:
+    - port: 5432
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: booking-db-init
+data:
+  10-create-databases.sh: |
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for db in flights tickets privileges; do
+      password_var="${db}_password"
+      export DB_PASSWORD="${!password_var}"
+      psql -v ON_ERROR_STOP=1 --username postgres --dbname postgres \
+        --set=db="$db" <<'SQL'
+    \getenv password DB_PASSWORD
+    CREATE ROLE :"db" LOGIN PASSWORD :'password';
+    CREATE DATABASE :"db" OWNER :"db";
+    REVOKE CONNECT ON DATABASE :"db" FROM PUBLIC;
+    SQL
+    done
+    psql -v ON_ERROR_STOP=1 --username postgres --dbname postgres <<'SQL'
+    REVOKE CONNECT ON DATABASE postgres, template1 FROM PUBLIC;
+    SQL
+    touch "$PGDATA/.booking-initialized"
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+spec:
+  serviceName: postgres
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:16
+          env:
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: booking-db, key: admin-password}
+            - name: flights_password
+              valueFrom:
+                secretKeyRef: {name: booking-db, key: flights-password}
+            - name: tickets_password
+              valueFrom:
+                secretKeyRef: {name: booking-db, key: tickets-password}
+            - name: privileges_password
+              valueFrom:
+                secretKeyRef: {name: booking-db, key: privileges-password}
+          readinessProbe:
+            exec:
+              command: [sh, -ec, 'test -f "$PGDATA/.booking-initialized" && pg_isready -h 127.0.0.1 -U postgres']
+            periodSeconds: 3
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d
+      volumes:
+        - name: init
+          configMap:
+            name: booking-db-init
+            defaultMode: 0555
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 1Gi

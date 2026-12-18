@@ -1,0 +1,9 @@
+imageRegistry: docker.io/alyoks1
+imageTag: v1
+port: 8080
+env: {}
+databaseKey: ""
+ingress:
+  enabled: false
+  className: ""
+  host: ""
